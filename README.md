@@ -75,6 +75,23 @@ streamlit run app.py
 - `library_export.csv`: exportacion de la biblioteca
 - `renati_storage_state.json`: sesion guardada del navegador
 
-## Siguiente paso recomendado
+##  Clonacion 
 
-La base ya incluye un flujo inicial con Playwright para abrir un navegador real, guardar sesion y reutilizarla en importaciones posteriores. El siguiente ajuste sera endurecer la extraccion de metadatos segun el HTML real que devuelva RENATI en tu entorno.
+ La base ya incluye un flujo inicial con Playwright para abrir un navegador real, guardar sesion y reutilizarla en importaciones posteriores. El siguiente ajuste sera endurecer la extraccion de metadatos segun el HTML real que devuelva RENATI en tu entorno.
+
+- Instala Python si no lo tienes.
+- Copia la carpeta del proyecto a la laptop.
+- Abre PowerShell.
+- Entra a la carpeta del proyecto:
+- ```cd "RUTA\DE\TU\PROYECTO"```
+- Crea un entorno virtual:
+- ```python -m venv .venv```
+- Actívalo:
+- ```.venv\Scripts\Activate.ps1```
+- Instala dependencias:
+- ```pip install -r requirements.txt```
+- Instala Chromium para Playwright:
+- ```python -m playwright install chromium```
+- Ejecuta la app:
+- ```streamlit run app.py```
+Con eso ya la usas localmente en esa laptop.
