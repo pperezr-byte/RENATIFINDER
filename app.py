@@ -19,7 +19,10 @@ from data_store import (
     save_library,
     upsert_entry,
 )
+from google_sheets_store import load_google_sheets_config, save_google_sheets_config
+from google_sheets_sync import GoogleSheetsSyncError, sync_library_to_google_sheets
 from playwright_renati import PlaywrightRenatiClient
+from renati_watch_store import load_renati_watch_config, save_renati_watch_config
 from renati_client import RenatiClient, RenatiRecord
 
 
@@ -161,10 +164,76 @@ def ensure_state() -> None:
         st.session_state.selected_entry_id = st.session_state.library[0]["id"] if st.session_state.library else ""
     if "browser_client" not in st.session_state:
         st.session_state.browser_client = PlaywrightRenatiClient(headed=True)
+    if "google_sheets_config" not in st.session_state:
+        st.session_state.google_sheets_config = load_google_sheets_config()
+    if "last_sync_message" not in st.session_state:
+        st.session_state.last_sync_message = ""
+    if "renati_watch_config" not in st.session_state:
+        st.session_state.renati_watch_config = load_renati_watch_config()
+    if "search_result_urls" not in st.session_state:
+        st.session_state.search_result_urls = []
+    if "last_batch_ids" not in st.session_state:
+        st.session_state.last_batch_ids = []
+    if "manual_batch_urls" not in st.session_state:
+        st.session_state.manual_batch_urls = ""
 
 
 def persist_library() -> None:
     save_library(st.session_state.library)
+    auto_sync_google_sheets()
+
+
+def save_google_sheets_settings(enabled: bool, spreadsheet_id: str, worksheet_name: str, credentials_path: str) -> None:
+    config = {
+        "enabled": enabled,
+        "spreadsheet_id": spreadsheet_id,
+        "worksheet_name": worksheet_name,
+        "credentials_path": credentials_path,
+    }
+    st.session_state.google_sheets_config = config
+    save_google_sheets_config(config)
+
+
+def save_renati_watch_settings(
+    enabled: bool,
+    collection_urls_text: str,
+    search_queries_text: str,
+    max_pages_per_collection: int,
+) -> None:
+    config = {
+        "enabled": enabled,
+        "collection_urls": [line.strip() for line in collection_urls_text.splitlines() if line.strip()],
+        "search_queries": [line.strip() for line in search_queries_text.splitlines() if line.strip()],
+        "max_pages_per_collection": max_pages_per_collection,
+    }
+    st.session_state.renati_watch_config = config
+    save_renati_watch_config(config)
+
+
+def sync_google_sheets_now() -> bool:
+    try:
+        result = sync_library_to_google_sheets(
+            st.session_state.library,
+            st.session_state.google_sheets_config,
+        )
+        st.session_state.last_sync_message = (
+            f"Google Sheets actualizado: {result['rows_written']} filas en "
+            f"{result['worksheet_name']}."
+        )
+        return True
+    except GoogleSheetsSyncError as exc:
+        st.session_state.last_error = str(exc)
+        return False
+    except Exception as exc:
+        st.session_state.last_error = f"Error sincronizando con Google Sheets: {exc}"
+        return False
+
+
+def auto_sync_google_sheets() -> None:
+    config = st.session_state.google_sheets_config
+    if not bool(config.get("enabled")):
+        return
+    sync_google_sheets_now()
 
 
 def schedule_auto_refresh(enabled: bool, seconds: int) -> None:
@@ -193,6 +262,19 @@ def add_record_to_library(record: RenatiRecord, source_kind: str) -> None:
     st.session_state.selected_entry_id = str(entry["id"])
     persist_library()
     set_active_record(record)
+
+
+def add_records_to_library(records: list[RenatiRecord], source_kind: str) -> None:
+    batch_ids: list[str] = []
+    for record in records:
+        entry = record_to_entry(record, source_kind=source_kind)
+        st.session_state.library = upsert_entry(st.session_state.library, entry)
+        batch_ids.append(str(entry["id"]))
+        st.session_state.selected_entry_id = str(entry["id"])
+    st.session_state.last_batch_ids = batch_ids
+    persist_library()
+    if records:
+        set_active_record(records[0])
 
 
 def load_record(source_value: str) -> None:
@@ -230,6 +312,56 @@ def bootstrap_browser_session(source_value: str) -> None:
         st.session_state.last_error = str(exc)
     except ValueError as exc:
         st.session_state.last_error = str(exc)
+
+
+def search_bulk_urls(query: str, max_pages: int) -> None:
+    try:
+        st.session_state.search_result_urls = st.session_state.browser_client.search_item_urls(query, max_pages=max_pages)
+        st.session_state.last_error = ""
+        if not st.session_state.search_result_urls:
+            st.warning("No encontre resultados para esa busqueda en RENATI.")
+    except RuntimeError as exc:
+        st.session_state.last_error = str(exc)
+    except ValueError as exc:
+        st.session_state.last_error = str(exc)
+
+
+def import_search_results(source_kind: str = "renati-search") -> None:
+    result_urls = list(st.session_state.search_result_urls)
+    if not result_urls:
+        st.session_state.last_error = "Primero ejecuta la busqueda para obtener resultados."
+        return
+    imported_records: list[RenatiRecord] = []
+    failed_urls: list[str] = []
+    for url in result_urls:
+        try:
+            imported_records.append(st.session_state.browser_client.fetch_record(url))
+        except Exception:
+            failed_urls.append(url)
+    if imported_records:
+        add_records_to_library(imported_records, source_kind=source_kind)
+        st.success(f"Se importaron {len(imported_records)} trabajos desde la busqueda.")
+    if failed_urls:
+        st.warning(f"No pude importar {len(failed_urls)} resultados del lote actual.")
+
+
+def import_direct_item_urls(urls_text: str, source_kind: str = "renati-direct-batch") -> None:
+    direct_urls = [line.strip() for line in urls_text.splitlines() if line.strip()]
+    if not direct_urls:
+        st.session_state.last_error = "Pega al menos una URL directa de RENATI para importar el lote."
+        return
+    imported_records: list[RenatiRecord] = []
+    failed_urls: list[str] = []
+    for url in direct_urls:
+        try:
+            imported_records.append(st.session_state.browser_client.fetch_record(url))
+        except Exception:
+            failed_urls.append(url)
+    if imported_records:
+        add_records_to_library(imported_records, source_kind=source_kind)
+        st.success(f"Se importaron {len(imported_records)} trabajos desde URLs directas de RENATI.")
+    if failed_urls:
+        st.warning(f"No pude importar {len(failed_urls)} URLs del lote pegado.")
 
 
 def create_manual_record(
@@ -328,6 +460,78 @@ def render_sidebar() -> tuple[bool, int]:
             "La biblioteca ya guarda tus registros en un archivo local JSON para que "
             "no se pierdan al reiniciar la app."
         )
+        st.divider()
+        st.subheader("Google Sheets")
+        with st.form("google_sheets_config_form"):
+            sheets_enabled = st.toggle(
+                "Sincronizacion automatica",
+                value=bool(st.session_state.google_sheets_config.get("enabled", False)),
+                help="Si esta activa, cada cambio en la biblioteca tambien se refleja en Google Sheets.",
+            )
+            spreadsheet_id = st.text_input(
+                "Spreadsheet ID",
+                value=str(st.session_state.google_sheets_config.get("spreadsheet_id", "")),
+                help="Es el identificador largo que aparece en la URL del Google Sheet.",
+            )
+            worksheet_name = st.text_input(
+                "Nombre de la hoja",
+                value=str(st.session_state.google_sheets_config.get("worksheet_name", "RENATI")),
+            )
+            credentials_path = st.text_input(
+                "Ruta del JSON de servicio",
+                value=str(st.session_state.google_sheets_config.get("credentials_path", "service_account.json")),
+                help="Archivo JSON de la cuenta de servicio de Google Cloud.",
+            )
+            save_settings = st.form_submit_button("Guardar configuracion", width="stretch")
+        if save_settings:
+            save_google_sheets_settings(
+                enabled=sheets_enabled,
+                spreadsheet_id=spreadsheet_id,
+                worksheet_name=worksheet_name,
+                credentials_path=credentials_path,
+            )
+            st.success("Configuracion de Google Sheets guardada.")
+
+        if st.button("Sincronizar ahora con Google Sheets", width="stretch"):
+            if sync_google_sheets_now():
+                st.success(st.session_state.last_sync_message)
+        if st.session_state.last_sync_message:
+            st.caption(st.session_state.last_sync_message)
+        st.divider()
+        st.subheader("Vigilancia RENATI")
+        with st.form("renati_watch_config_form"):
+            watch_enabled = st.toggle(
+                "Descubrir trabajos nuevos",
+                value=bool(st.session_state.renati_watch_config.get("enabled", False)),
+                help="Busca nuevos trabajos en colecciones de RENATI y los agrega automaticamente a la biblioteca.",
+            )
+            collection_urls_text = st.text_area(
+                "Colecciones RENATI a vigilar",
+                value="\n".join(st.session_state.renati_watch_config.get("collection_urls", [])),
+                help="Pega una URL de coleccion por linea. Ejemplo: https://renati.sunedu.gob.pe/handle/renati/1704357",
+            )
+            search_queries_text = st.text_area(
+                "Busquedas RENATI a vigilar",
+                value="\n".join(st.session_state.renati_watch_config.get("search_queries", [])),
+                help="Pega una palabra clave por linea. Ejemplo: mercados virtuales",
+            )
+            max_pages_per_collection = st.number_input(
+                "Paginas por coleccion",
+                min_value=1,
+                max_value=20,
+                value=int(st.session_state.renati_watch_config.get("max_pages_per_collection", 2)),
+                step=1,
+                help="Cuantas paginas de resultados revisar por cada coleccion.",
+            )
+            save_watch_settings = st.form_submit_button("Guardar vigilancia", width="stretch")
+        if save_watch_settings:
+            save_renati_watch_settings(
+                enabled=watch_enabled,
+                collection_urls_text=collection_urls_text,
+                search_queries_text=search_queries_text,
+                max_pages_per_collection=int(max_pages_per_collection),
+            )
+            st.success("Configuracion de vigilancia RENATI guardada.")
     return auto_refresh, refresh_seconds
 
 
@@ -377,7 +581,7 @@ def render_metric_card(label: str, value: str) -> None:
 
 def render_capture_panel() -> None:
     st.subheader("Captura")
-    tabs = st.tabs(["Desde RENATI", "Con navegador", "Carga manual"])
+    tabs = st.tabs(["Desde RENATI", "Con navegador", "Busqueda masiva", "URLs directas", "Carga manual"])
 
     with tabs[0]:
         source_value = st.text_input(
@@ -455,6 +659,68 @@ def render_capture_panel() -> None:
         )
 
     with tabs[2]:
+        st.caption(
+            "Busca trabajos dentro de RENATI por palabra clave, detecta todos los resultados "
+            "que aparezcan en las paginas revisadas y luego carga toda su metadata a la biblioteca."
+        )
+        bulk_query = st.text_input(
+            "Busqueda masiva en RENATI",
+            key="bulk_search_query",
+            value="mercados virtuales",
+            help="Ejemplo: mercados virtuales",
+        )
+        bulk_pages = st.number_input(
+            "Paginas de resultados a revisar",
+            min_value=1,
+            max_value=20,
+            value=3,
+            step=1,
+            help="Cuantas paginas de la busqueda vas a recorrer.",
+        )
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("1. Buscar resultados RENATI", type="primary", width="stretch"):
+                search_bulk_urls(bulk_query, int(bulk_pages))
+        with c2:
+            if st.button("2. Importar metadata del lote", width="stretch"):
+                import_search_results()
+
+        if st.session_state.search_result_urls:
+            preview_rows = [{"URL detectada": url} for url in st.session_state.search_result_urls]
+            st.markdown("**Vista previa de URLs encontradas**")
+            st.dataframe(preview_rows, width="stretch", hide_index=True)
+            st.caption(f"Resultados detectados en el lote actual: {len(st.session_state.search_result_urls)}")
+
+    with tabs[3]:
+        st.caption(
+            "Si ya tienes los links directos de RENATI con formato `/item/...`, pegarlos aqui es la forma "
+            "mas robusta de importar metadata en lote usando tu sesion actual del navegador."
+        )
+        direct_urls_text = st.text_area(
+            "URLs directas de RENATI",
+            key="manual_batch_urls",
+            help="Pega una URL `/item/...` por linea.",
+            height=180,
+        )
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("Importar lote desde URLs directas", type="primary", width="stretch"):
+                import_direct_item_urls(direct_urls_text)
+        with c2:
+            if st.button("Limpiar lote pegado", width="stretch"):
+                st.session_state.manual_batch_urls = ""
+                st.rerun()
+
+        preview_urls = [line.strip() for line in direct_urls_text.splitlines() if line.strip()]
+        if preview_urls:
+            st.markdown("**Vista previa de URLs pegadas**")
+            st.dataframe(
+                [{"URL directa": url} for url in preview_urls],
+                width="stretch",
+                hide_index=True,
+            )
+
+    with tabs[4]:
         with st.form("manual_library_form"):
             title = st.text_input("Titulo")
             authors = st.text_input(
@@ -487,6 +753,19 @@ def render_capture_panel() -> None:
             add_record_to_library(record, source_kind="manual")
             st.session_state.last_error = ""
             st.success("Trabajo guardado en la biblioteca.")
+
+
+def render_batch_preview() -> None:
+    if not st.session_state.last_batch_ids:
+        return
+    batch_items = [
+        item for item in st.session_state.library
+        if str(item.get("id")) in set(st.session_state.last_batch_ids)
+    ]
+    if not batch_items:
+        return
+    st.subheader("Vista previa del ultimo lote importado")
+    st.dataframe(build_table_rows(batch_items), width="stretch", hide_index=True)
 
 
 def render_library_table() -> None:
@@ -651,6 +930,7 @@ def main() -> None:
     if st.session_state.last_error:
         st.error(st.session_state.last_error)
 
+    render_batch_preview()
     render_library_table()
     render_detail_panel()
     st.caption(

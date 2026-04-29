@@ -41,6 +41,10 @@ class PlaywrightRenatiClient:
             raw_metadata=record.get("raw_metadata", {}),
         )
 
+    def search_item_urls(self, query: str, max_pages: int = 1) -> list[str]:
+        payload = self._run_bridge("search", query, extra_args=["--max-pages", str(max_pages)])
+        return [str(url).strip() for url in payload.get("item_urls", []) if str(url).strip()]
+
     def has_session(self) -> bool:
         return SESSION_FILE.exists()
 
@@ -48,21 +52,25 @@ class PlaywrightRenatiClient:
         if SESSION_FILE.exists():
             SESSION_FILE.unlink()
 
-    def _run_bridge(self, command: str, target: str) -> dict[str, object]:
+    def _run_bridge(self, command: str, target: str, extra_args: list[str] | None = None) -> dict[str, object]:
         if not BRIDGE_FILE.exists():
             raise RuntimeError("No existe el archivo puente de Playwright.")
 
+        command_args = [
+            sys.executable,
+            str(BRIDGE_FILE),
+            command,
+            target,
+            "--timeout-ms",
+            str(self.timeout_ms),
+            "--headed",
+            "1" if self.headed else "0",
+        ]
+        if extra_args:
+            command_args.extend(extra_args)
+
         completed = subprocess.run(
-            [
-                sys.executable,
-                str(BRIDGE_FILE),
-                command,
-                target,
-                "--timeout-ms",
-                str(self.timeout_ms),
-                "--headed",
-                "1" if self.headed else "0",
-            ],
+            command_args,
             capture_output=True,
             text=True,
             check=False,
